@@ -1,0 +1,172 @@
+esphome:
+  name: soilmonitor
+  friendly_name: SoilMonitor
+
+  # on_boot:    
+  # # #Try this if sensors don't boot. https://community.home-assistant.io/t/add-sensor-delay-upon-power-on/158567/6?u=mahko_mahko
+  #   # https://community.home-assistant.io/t/i2c-bus-scan-after-deep-sleep-recovery/524925/7?u=mahko_mahko
+  # - priority: -100
+  #   then:        
+  #     #Auto sensor updates are turned off in the configuration and manually requested on boot. These are multi-sampled and then aggregated. 
+  #     #The ESP then goes back to sleep when they're done (unless told to stay awake).
+  #       #Request sensor updates        
+  #     - logger.log: "....Turning on sensor power"
+  #     - switch.turn_on: soil_sensor_1_power
+  #     - logger.log: "....Starting sensor updates"
+  #     - repeat:
+  #         count: 10 #Update cycles
+  #         then:
+  #           - component.update: batt_voltage #Battery level
+  #           - delay: 200ms
+  #           - component.update: soil_sensor_1_voltage #Moisture level
+  #           - delay: 200ms
+  # on_shutdown: #Includes deep sleep
+  #   priority: -100
+  #   then:              
+  #   #Turn off power to the moisture sensors. It will retore as on when it wakes.
+  #     - logger.log: "Turning off sensor power..."
+  #     - switch.turn_off: soil_sensor_1_power
+  #     - delay: 200ms
+
+
+substitutions:
+  soil_sensor_1_analog_pin: GPIO0
+  soil_sensor_2_analog_pin: GPIO1
+  soil_sensor_3_analog_pin: GPIO2
+  soil_sensor_4_analog_pin: GPIO4
+  soil_sensor_1_enable_pin: GPIO21
+  soil_sensor_2_enable_pin: GPIO22
+  soil_sensor_3_enable_pin: GPIO23
+  soil_sensor_4_enable_pin: GPIO16
+  batt_voltage_pin: GPIO6
+
+esp32:
+  board: esp32-c6-devkitc-1
+  flash_size: 8MB
+  variant: esp32c6
+  framework:
+    type: esp-idf
+    version: "5.3.0"
+    platform_version: 6.8.1
+    sdkconfig_options:
+      CONFIG_ESPTOOLPY_FLASHSIZE_8MB: y
+
+external_components:
+  - source: github://PhracturedBlue/c6_adc
+
+
+# Example OpenThread component configuration
+network:
+  enable_ipv6: true
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "cH9Ogvb6CNon7F6K6UMLscv+FnMG0VdVm2+TJWFNuEY="
+
+ota:
+  - platform: esphome
+    password: "4c3dac516f7ee3af01d769dc97d989db"
+
+# Example OpenThread TLV value from the Thread information in Home Assistant
+openthread:
+  tlv: 0e080000000000010000000300000f4a0300001435060004001fffe002086ad8af925105c8610708fd3d87888d4b04e005107434c32c59c7095ecac23f069a49604d030e68612d7468726561642d35356333010255c30410934792d9f238c417ead89f2cbbc7468b0c0402a0f7f8
+
+#Control power to the moisture sensors
+switch:
+  # Switches for sensor 1
+  - platform: gpio
+    id: soil_sensor_1_power 
+    name: Soil sensor 1 power
+    device_class: switch
+    pin: ${soil_sensor_1_enable_pin}
+    # Set internal to false for testing purposes.  Set internal to true for production.
+    internal: false
+  - platform: template
+    id: soil_sensor_1_enable
+    name: Soil sensor 1 enable 
+    device_class: switch
+    #optimistic: true
+    turn_on_action: 
+      - switch.turn_on: soil_sensor_1_power
+    turn_off_action: 
+      - switch.turn_off: soil_sensor_1_power
+sensor:
+#Notes:
+#Voltage divider: Used 2 x 220K Ohm resistors
+# Trying out external component c6_adc. At time of writing, the standard adc component does not support ESP32-C6
+  - platform: c6_adc
+    id: batt_voltage
+    name: Battery Voltage
+    pin: ${batt_voltage_pin}
+    #update_interval: never
+    update_interval: 2s
+    accuracy_decimals: 2
+    attenuation: 12db
+    unit_of_measurement: V
+    filters:
+      # #Scale it back up from voltage divided value (X2)
+      - multiply: 2
+      - median: #Use moving median to smooth noise.
+          window_size: 10
+          send_every: 10
+          send_first_at: 10
+
+#Convert the Voltage to a battery  level (%)
+  - platform: copy
+    source_id: batt_voltage
+    id: batt_level
+    icon: "mdi:battery"
+    name: Battery Percent
+    unit_of_measurement: '%'
+    accuracy_decimals: 0
+    filters:
+      # Map from voltage to Battery level
+      - calibrate_linear:
+          - 3.1 -> 0 #Set 3.0 to 0% even though it can go lower (2.4V), for life extention. There's not much capacity below this anyway.
+          - 4.1 -> 100 #Set 4.05 to 100% even though it can go higher (~4.2V), for life extention.
+       
+      #Overide values less than 0% and more than 100%
+      - lambda: |
+          if (x < 0) return 0; 
+          else if (x > 100) return 100;
+          else return ceil(x / 5) * 5;
+
+
+#Capacitive soil moisture sensor: https://www.aliexpress.com/item/32832538686.html?spm=a2g0o.order_list.0.0.55771802WgNqEA
+#Voltage of the Capacitive soil moisture sensor
+  - platform: c6_adc
+    name: Soil Sensor 1 Volts 
+    id: soil_sensor_1_voltage    
+    pin: ${soil_sensor_1_analog_pin}
+    accuracy_decimals: 1
+    #update_interval: never
+    update_interval: 2s
+    attenuation: 12db
+    filters:
+      - median:     #Use moving median to deal with noise. Sample 10, push 1.
+          window_size: 10
+          send_every: 10
+          send_first_at: 10
+
+#Convert the Voltage to a moisture  level (%)
+  - platform: copy
+    source_id: soil_sensor_1_voltage
+    id: soil_sensor_1_moisture
+    name: Soil Sensor 1 Moisture
+    icon: "mdi:water-percent"
+    unit_of_measurement: '%'
+    accuracy_decimals: 1
+    filters:
+      #max and min values taken from testing with glass of water. Prob need to do in-situ tests.
+      - calibrate_linear:
+          - 1.66 -> 100.0
+          - 2.90 -> 0.0
+      #Handle/cap boundaries
+      - lambda: |
+          if (x < 0) return 0; 
+          else if (x > 100) return 100;
+          else return (x);
